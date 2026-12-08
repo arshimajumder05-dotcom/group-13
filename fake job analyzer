@@ -1,12 +1,8 @@
 import re
 import csv
 from collections import defaultdict
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
-# -----------------------------------------
-# FAKE JOB ADVERTISEMENT RISK ANALYZER
-# -----------------------------------------
-
-# Suspicious indicators and their risk points
 RISK_INDICATORS = {
     "registration fee": 25,
     "training fee": 20,
@@ -19,32 +15,32 @@ RISK_INDICATORS = {
     "no experience required": 5
 }
 
+FREE_EMAIL_DOMAINS = {
+    "gmail.com", "yahoo.com", "outlook.com",
+    "hotmail.com", "rediffmail.com", "icloud.com"
+}
 
-# -----------------------------------------
-# 1. EXTRACT INFORMATION
-# -----------------------------------------
+TRACKING_PARAMETERS = {
+    "utm_source", "utm_medium", "utm_campaign",
+    "utm_term", "utm_content", "fbclid", "gclid"
+}
+
 
 def extract_details(text):
 
-    # Extract emails
     emails = list(set(re.findall(
-        r'[\w.+-]+@[\w-]+\.[\w.-]+',
-        text
+        r'[\w.+-]+@[\w-]+(?:\.[\w-]+)+', text
     )))
 
-    # Extract phone numbers
     phones = list(set(re.findall(
-        r'\+?\d[\d\s()-]{7,}\d',
-        text
+        r'\+?\d[\d\s()-]{7,}\d', text
     )))
 
-    # Extract URLs
     urls = list(set(re.findall(
         r'https?://[^\s<>"\']+|www\.[^\s<>"\']+',
         text
     )))
 
-    # Extract salary
     salary_match = re.search(
         r'(?:salary|stipend|pay|ctc)\s*[:\-]?\s*(?:INR|Rs\.?|₹)?\s*[\d,]+(?:\s*-\s*[\d,]+)?(?:\s*(?:per month|monthly|per annum|LPA))?',
         text,
@@ -53,25 +49,22 @@ def extract_details(text):
 
     salary = salary_match.group(0) if salary_match else "Not mentioned"
 
-    # Extract company
     company_match = re.search(
-        r'(?:company|organization)\s*[:\-]\s*(.+)',
+        r'(?:company|organization)\s*[:\-]\s*([^\n]+)',
         text,
         re.IGNORECASE
     )
 
     company = company_match.group(1).strip() if company_match else "Not identified"
 
-    # Extract job role
     role_match = re.search(
-        r'(?:job role|position|role)\s*[:\-]\s*(.+)',
+        r'(?:job role|position|role)\s*[:\-]\s*([^\n]+)',
         text,
         re.IGNORECASE
     )
 
     role = role_match.group(1).strip() if role_match else "Not identified"
 
-    # Extract description
     description_match = re.search(
         r'(?:description|job description)\s*[:\-]\s*(.*)',
         text,
@@ -91,10 +84,6 @@ def extract_details(text):
     }
 
 
-# -----------------------------------------
-# 2. CALCULATE RISK SCORE
-# -----------------------------------------
-
 def calculate_risk(text):
 
     score = 0
@@ -104,37 +93,72 @@ def calculate_risk(text):
 
     for keyword, points in RISK_INDICATORS.items():
 
-        # Check for suspicious keywords
-        if keyword in text_lower:
+        pattern = r'\b' + re.escape(keyword) + r'\b'
+
+        matches = list(re.finditer(pattern, text_lower))
+
+        for match in matches:
+
+            before = text_lower[max(0, match.start() - 30):match.start()]
+
+            if re.search(
+                r'\b(no|not|without|never|free of)\s+(?:\w+\s+){0,2}$',
+                before
+            ):
+                continue
 
             score += points
-            detected.append(keyword)
+            detected.append({
+                "indicator": keyword,
+                "points": points
+            })
+            break
 
-    # Maximum risk score is 100
     score = min(score, 100)
 
-    # Classify risk
     if score >= 50:
         level = "HIGH RISK"
     elif score >= 25:
-        level = "MEDIUM RISK"
+        level = "NEEDS HUMAN REVIEW"
     else:
         level = "LOW RISK"
 
     return score, level, detected
 
 
-# -----------------------------------------
-# 3. DUPLICATE URL DETECTION
-# -----------------------------------------
+def normalize_url(url):
+
+    if url.startswith("www."):
+        url = "https://" + url
+
+    parts = urlsplit(url)
+
+    filtered_params = [
+        (key, value)
+        for key, value in parse_qsl(parts.query)
+        if key.lower() not in TRACKING_PARAMETERS
+        and not key.lower().startswith("utm_")
+    ]
+
+    path = parts.path.rstrip("/")
+
+    normalized = urlunsplit((
+        parts.scheme.lower(),
+        parts.netloc.lower(),
+        path,
+        urlencode(filtered_params),
+        ""
+    ))
+
+    return normalized
+
 
 def detect_duplicates(all_urls):
 
     url_count = defaultdict(int)
 
     for url in all_urls:
-        normalized_url = url.lower().rstrip("/")
-
+        normalized_url = normalize_url(url)
         url_count[normalized_url] += 1
 
     duplicates = [
@@ -145,9 +169,34 @@ def detect_duplicates(all_urls):
     return duplicates
 
 
-# -----------------------------------------
-# 4. EXPORT RISK SUMMARY
-# -----------------------------------------
+def analyze_email_domains(emails, company):
+
+    findings = []
+
+    company_domain = re.sub(
+        r'[^a-z0-9]', '', company.lower().split()[0]
+    ) if company != "Not identified" else ""
+
+    for email in emails:
+
+        domain = email.split("@")[-1].lower()
+
+        if domain in FREE_EMAIL_DOMAINS:
+            findings.append(
+                email + " - Free email provider"
+            )
+
+        elif company_domain:
+
+            domain_name = domain.split(".")[0]
+
+            if company_domain not in domain_name and domain_name not in company_domain:
+                findings.append(
+                    email + " - Possible company/email domain mismatch"
+                )
+
+    return findings
+
 
 def export_summary(results):
 
@@ -161,18 +210,20 @@ def export_summary(results):
         writer = csv.writer(file)
 
         writer.writerow([
-            "Company",
-            "Role",
-            "Salary",
-            "Emails",
-            "Phones",
-            "URLs",
-            "Risk Score",
-            "Risk Level",
-            "Suspicious Indicators"
+            "Company", "Role", "Salary",
+            "Emails", "Phones", "URLs",
+            "Risk Score", "Risk Level",
+            "Suspicious Indicators",
+            "Email Domain Findings"
         ])
 
         for result in results:
+
+            indicators = ", ".join(
+                item["indicator"] + " (" +
+                str(item["points"]) + " points)"
+                for item in result["indicators"]
+            )
 
             writer.writerow([
                 result["company"],
@@ -183,16 +234,13 @@ def export_summary(results):
                 ", ".join(result["urls"]),
                 result["score"],
                 result["level"],
-                ", ".join(result["indicators"])
+                indicators,
+                ", ".join(result["email_findings"])
             ])
 
     print("\nRisk summary exported successfully!")
     print("File name: risk_summary.csv")
 
-
-# -----------------------------------------
-# 5. MAIN PROGRAM
-# -----------------------------------------
 
 def main():
 
@@ -206,12 +254,12 @@ def main():
     while True:
 
         print("\nEnter job advertisement details.")
-        print("Paste the advertisement below.")
         print("Type END on a new line to finish:\n")
 
         lines = []
 
         while True:
+
             line = input()
 
             if line.strip().upper() == "END":
@@ -225,26 +273,27 @@ def main():
             print("No advertisement entered!")
             continue
 
-        # Extract details
         details = extract_details(advertisement)
 
-        # Calculate risk
         score, level, indicators = calculate_risk(advertisement)
 
-        # Save URLs
+        email_findings = analyze_email_domains(
+            details["emails"],
+            details["company"]
+        )
+
         all_urls.extend(details["urls"])
 
-        # Store results
         result = {
             **details,
             "score": score,
             "level": level,
-            "indicators": indicators
+            "indicators": indicators,
+            "email_findings": email_findings
         }
 
         results.append(result)
 
-        # Display extracted information
         print("\n" + "=" * 55)
         print("          JOB ADVERTISEMENT ANALYSIS")
         print("=" * 55)
@@ -256,11 +305,26 @@ def main():
         print("Phone Numbers:", details["phones"] or "Not found")
         print("URLs:", details["urls"] or "Not found")
 
-        print("\nDescription:")
-        print(details["description"])
+        print("\nEmail Domain Analysis:")
+
+        if email_findings:
+            for finding in email_findings:
+                print("-", finding)
+        else:
+            print("No email domain concerns detected.")
 
         print("\nSuspicious Indicators:")
-        print(indicators if indicators else "None detected")
+
+        if indicators:
+            for item in indicators:
+                print(
+                    item["indicator"],
+                    "-",
+                    item["points"],
+                    "points"
+                )
+        else:
+            print("None detected.")
 
         print("\nRisk Score:", score, "/ 100")
         print("Risk Level:", level)
@@ -268,13 +332,12 @@ def main():
         print("=" * 55)
 
         choice = input(
-            "\nDo you want to analyze another advertisement? (yes/no): "
+            "\nAnalyze another advertisement? (yes/no): "
         ).strip().lower()
 
         if choice != "yes":
             break
 
-    # Detect duplicate URLs
     duplicates = detect_duplicates(all_urls)
 
     print("\n" + "=" * 55)
@@ -287,10 +350,9 @@ def main():
     else:
         print("No duplicate URLs found.")
 
-    # Export CSV report
     if results:
         export_summary(results)
 
 
-if __name__ == "__main__":
+if _name_ == "_main_":
     main()
